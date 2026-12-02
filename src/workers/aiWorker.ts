@@ -2,6 +2,23 @@ import { MultiDocVectorStore } from '../utils/vectorStore';
 import { DocumentChunk, RetrievalResult, Citation } from '../types';
 import { extractSnippet } from '../utils/chunking';
 
+// Dynamically resolve local asset paths so they work offline on root domains and GitHub Pages subpaths
+const resolveAssetPath = (subpath: string): string => {
+  const clean = subpath.replace(/^\/+/, '');
+  try {
+    if (typeof self !== 'undefined' && self.location) {
+      const href = self.location.href;
+      if (href.includes('/assets/')) {
+        return new URL('../' + clean, href).href;
+      }
+      return new URL(clean, href).href;
+    }
+  } catch {
+    // fallback
+  }
+  return '/' + clean;
+};
+
 // WebLLM and Transformers types
 type WebLLMEngine = {
   chat: {
@@ -17,9 +34,13 @@ type WebLLMEngine = {
 };
 
 let webllmEngine: WebLLMEngine | null = null;
-let currentModelId = 'Qwen2.5-1.5B-Instruct-q4f16_1-MLC';
+let currentModelId = 'fast-client-engine';
 let currentEngine: 'webgpu' | 'wasm' | 'fast-client' = 'fast-client';
 let isModelLoading = false;
+
+// Transformers.js pipeline reference
+let transformersEnvConfigured = false;
+let embeddingPipeline: any = null;
 
 // Vector Store instance inside worker
 const vectorStore = new MultiDocVectorStore();
@@ -50,6 +71,148 @@ export interface GenerateQueryMessage {
   prompt: string;
   mode: 'qa' | 'summary' | 'compare' | 'takeaways' | 'actions';
   activeDocIds: string[];
+}
+
+/**
+ * Check if Transformers.js embedding model files are already in browser Cache Storage
+ */
+async function isEmbeddingModelCached(modelId: string): Promise<{ inTransformersCache: boolean; inSwCache: boolean }> {
+  let inTransformersCache = false;
+  let inSwCache = false;
+  if (typeof caches === 'undefined') return { inTransformersCache, inSwCache };
+
+  try {
+    const tfCache = await caches.open('transformers-cache');
+    const tfKeys = await tfCache.keys();
+    inTransformersCache = tfKeys.some(req => req.url.includes(modelId));
+  } catch {
+    // ignore
+  }
+
+  try {
+    const swCache = await caches.open('omnidoc-model-weights-cache');
+    const swKeys = await swCache.keys();
+    inSwCache = swKeys.some(req => req.url.includes(modelId));
+  } catch {
+    // ignore
+  }
+
+  return { inTransformersCache, inSwCache };
+}
+
+/**
+ * Configure Transformers.js environment with local WASM paths & offline caching
+ */
+async function configureTransformersEnv() {
+  try {
+    const { env } = await import('@huggingface/transformers');
+
+    // Local /ort/ WASM directory - NEVER fetch from cdn.jsdelivr.net offline!
+    const ortPath = resolveAssetPath('ort/');
+    if (env.backends?.onnx?.wasm) {
+      env.backends.onnx.wasm.wasmPaths = ortPath;
+      // Avoid pthread SharedArrayBuffer errors on static hosts without COOP/COEP headers
+      if (typeof self !== 'undefined' && !self.crossOriginIsolated) {
+        env.backends.onnx.wasm.numThreads = 1;
+      }
+    }
+    env.useBrowserCache = true;
+    env.allowLocalModels = false;
+
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    (env as any).localFilesOnly = isOffline;
+
+    transformersEnvConfigured = true;
+  } catch (err) {
+    console.warn('Failed to configure Transformers.js env:', err);
+  }
+}
+
+/**
+ * Initialize compact local embedding model (Xenova/all-MiniLM-L6-v2)
+ */
+async function initEmbeddingModel(): Promise<boolean> {
+  if (embeddingPipeline) return true;
+
+  const MODEL_ID = 'Xenova/all-MiniLM-L6-v2';
+
+  try {
+    await configureTransformersEnv();
+    const { pipeline, env } = await import('@huggingface/transformers');
+
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+
+    if (isOffline) {
+      const { inTransformersCache, inSwCache } = await isEmbeddingModelCached(MODEL_ID);
+      if (!inTransformersCache && !inSwCache) {
+        console.warn('Offline and embedding model is not cached yet.');
+        return false;
+      }
+
+      (env as any).localFilesOnly = true;
+      if (inTransformersCache) {
+        // Transformers.js v3 throws if allowLocalModels=false && allowRemoteModels=false,
+        // so enable allowLocalModels while disabling remote fetches to read purely from transformers-cache
+        env.allowLocalModels = true;
+        env.allowRemoteModels = false;
+        try {
+          embeddingPipeline = await pipeline('feature-extraction', MODEL_ID, { local_files_only: true });
+          return true;
+        } finally {
+          env.allowLocalModels = false;
+          env.allowRemoteModels = true;
+        }
+      }
+
+      // Cached in Service Worker weights cache; allow fetch() to hit SW CacheFirst
+      env.allowLocalModels = false;
+      env.allowRemoteModels = true;
+      embeddingPipeline = await pipeline('feature-extraction', MODEL_ID);
+      return true;
+    }
+
+    (env as any).localFilesOnly = false;
+    env.allowLocalModels = false;
+    env.allowRemoteModels = true;
+
+    embeddingPipeline = await pipeline('feature-extraction', MODEL_ID, {
+      progress_callback: (report: any) => {
+        if (report.status === 'progress') {
+          const pct = Math.round(report.progress || 0);
+          self.postMessage({
+            type: 'MODEL_PROGRESS',
+            modelId: MODEL_ID,
+            progress: pct,
+            text: `Caching embedding model weights (${pct}%)...`
+          });
+        }
+      }
+    });
+
+    return true;
+  } catch (err: unknown) {
+    console.warn('Online embedding model fetch failed, retrying from browser cache / localFilesOnly:', err);
+    try {
+      const { pipeline, env } = await import('@huggingface/transformers');
+      const { inTransformersCache } = await isEmbeddingModelCached(MODEL_ID);
+      if (!inTransformersCache) {
+        return false;
+      }
+      (env as any).localFilesOnly = true;
+      env.allowLocalModels = true;
+      env.allowRemoteModels = false;
+      try {
+        embeddingPipeline = await pipeline('feature-extraction', MODEL_ID, { local_files_only: true });
+        return true;
+      } finally {
+        env.allowLocalModels = false;
+        env.allowRemoteModels = true;
+      }
+    } catch (offlineErr) {
+      console.warn('Embedding model not in local cache yet. Fast in-browser vector search active:', offlineErr);
+      return false;
+    }
+  }
 }
 
 /**
@@ -86,7 +249,7 @@ async function initializeWebLLM(modelId: string): Promise<boolean> {
         type: 'MODEL_PROGRESS',
         modelId,
         progress: 100,
-        text: 'WebGPU unavailable. Switched to Fast In-Browser Engine.'
+        text: 'WebGPU unavailable on this device. Switched to Fast In-Browser Engine.'
       });
       currentEngine = 'fast-client';
       isModelLoading = false;
@@ -102,6 +265,14 @@ async function initializeWebLLM(modelId: string): Promise<boolean> {
 
     // Dynamic import of @mlc-ai/web-llm
     const webllm = await import('@mlc-ai/web-llm');
+
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    if (isOffline) {
+      const cached = await webllm.hasModelInCache(modelId).catch(() => false);
+      if (!cached) {
+        throw new Error('Model weights not cached in browser yet while offline');
+      }
+    }
 
     const engine = await webllm.CreateMLCEngine(modelId, {
       initProgressCallback: (report) => {
@@ -171,7 +342,6 @@ async function synthesizeFastInBrowser(
     docMap.get(c.fileName)!.chunks.push(c);
   }
 
-  // Format response according to mode
   let responseText = '';
 
   if (retrieved.length === 0) {
@@ -279,7 +449,6 @@ All active documents provide complementary perspectives. Refer to the respective
     let actIndex = 1;
     for (const [fileName, docInfo] of docMap.entries()) {
       for (const chunk of docInfo.chunks) {
-        // Look for action words like must, shall, required, deadline, submit, ensure, verify
         const actionMatch = chunk.text.match(/(?:must|shall|should|required to|will|ensure|submit|deadline|date|within)\s+([^.?!;]{20,180}[.?!;])/i);
         const actionText = actionMatch ? actionMatch[0] : chunk.text.slice(0, 160).trim();
 
@@ -302,7 +471,6 @@ All active documents provide complementary perspectives. Refer to the respective
 Based on the information retrieved from the uploaded documents:
 
 `;
-    // Find sentences with query matches
     const queryTerms = prompt.toLowerCase().split(/\s+/).filter(t => t.length > 3);
     const answersFound: string[] = [];
 
@@ -344,7 +512,6 @@ Based on the information retrieved from the uploaded documents:
   for (let i = 0; i < words.length; i++) {
     const token = words[i] + (i < words.length - 1 ? ' ' : '');
     await onToken(token);
-    // Yield every token
     if (i % 4 === 0) {
       await new Promise(r => setTimeout(r, 12));
     }
@@ -361,6 +528,50 @@ self.onmessage = async (event: MessageEvent<InitModelMessage | SyncChunksMessage
     const { modelId, engine } = data;
     if (engine === 'webgpu') {
       await initializeWebLLM(modelId);
+    } else if (engine === 'wasm') {
+      const ok = await initEmbeddingModel();
+      if (ok) {
+        currentEngine = 'wasm';
+        currentModelId = modelId;
+
+        // Backfill embeddings for any chunks already loaded into the vector store
+        const existingChunks = vectorStore.getAllChunks();
+        const updatedChunks: DocumentChunk[] = [];
+        for (const ch of existingChunks) {
+          if (!ch.embedding) {
+            try {
+              const out = await embeddingPipeline(ch.text.slice(0, 500), { pooling: 'mean', normalize: true });
+              ch.embedding = Array.from(out.data);
+              updatedChunks.push(ch);
+            } catch {
+              // keep term vector fallback
+            }
+          }
+        }
+        if (updatedChunks.length > 0) {
+          self.postMessage({
+            type: 'SYNC_COMPLETE',
+            totalChunks: vectorStore.getChunkCount(),
+            updatedChunks
+          });
+        }
+
+        self.postMessage({
+          type: 'MODEL_READY',
+          modelId,
+          engine: 'wasm',
+          text: 'WASM Embedding + Neural RAG Engine ready (100% offline).'
+        });
+      } else {
+        currentEngine = 'fast-client';
+        currentModelId = 'fast-client-engine';
+        self.postMessage({
+          type: 'MODEL_READY',
+          modelId: 'fast-client-engine',
+          engine: 'fast-client',
+          text: 'Embedding model not cached offline yet. Fast In-Browser RAG Engine active.'
+        });
+      }
     } else {
       currentEngine = 'fast-client';
       currentModelId = modelId;
@@ -375,10 +586,27 @@ self.onmessage = async (event: MessageEvent<InitModelMessage | SyncChunksMessage
   }
 
   if (data.type === 'SYNC_CHUNKS') {
-    vectorStore.addChunks(data.chunks);
+    const chunks = data.chunks;
+
+    // If embedding pipeline is active, compute embeddings for new chunks
+    if (embeddingPipeline) {
+      for (const ch of chunks) {
+        if (!ch.embedding) {
+          try {
+            const out = await embeddingPipeline(ch.text.slice(0, 500), { pooling: 'mean', normalize: true });
+            ch.embedding = Array.from(out.data);
+          } catch {
+            // fallback to term vector
+          }
+        }
+      }
+    }
+
+    vectorStore.addChunks(chunks);
     self.postMessage({
       type: 'SYNC_COMPLETE',
-      totalChunks: vectorStore.getChunkCount()
+      totalChunks: vectorStore.getChunkCount(),
+      updatedChunks: chunks
     });
     return;
   }
@@ -407,9 +635,20 @@ self.onmessage = async (event: MessageEvent<InitModelMessage | SyncChunksMessage
 
     const startTime = performance.now();
 
+    // Compute dense query embedding if pipeline is ready
+    let queryEmbedding: number[] | undefined;
+    if (embeddingPipeline) {
+      try {
+        const out = await embeddingPipeline(prompt, { pooling: 'mean', normalize: true });
+        queryEmbedding = Array.from(out.data);
+      } catch {
+        // fallback
+      }
+    }
+
     // Retrieve top 4-6 chunks using diversity-aware hybrid search
     const topK = mode === 'qa' ? 5 : 6;
-    const retrieved = vectorStore.search(prompt, topK, activeSet);
+    const retrieved = vectorStore.search(prompt, topK, activeSet, queryEmbedding);
 
     // Extract citations
     const citations: Citation[] = retrieved.map(r => ({
@@ -437,7 +676,6 @@ self.onmessage = async (event: MessageEvent<InitModelMessage | SyncChunksMessage
 
     try {
       if (currentEngine === 'webgpu' && webllmEngine) {
-        // Construct grounded RAG prompt
         const contextBlocks = retrieved.map((r, i) =>
           `[Source ${i + 1}: ${r.chunk.fileName} (Page ${r.chunk.pageNumber})]\n${r.chunk.text}`
         ).join('\n\n---\n\n');
@@ -476,7 +714,7 @@ Provide a comprehensive, well-structured response with Markdown headings, bullet
         }
 
       } else {
-        // Fast In-Browser synthesis engine
+        // Fast In-Browser / WASM hybrid synthesis engine
         const allActiveChunks = vectorStore.getAllChunks(activeSet);
         await synthesizeFastInBrowser(prompt, mode, retrieved, allActiveChunks, sendToken);
       }
@@ -494,7 +732,6 @@ Provide a comprehensive, well-structured response with Markdown headings, bullet
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error('Generation error, falling back:', errMsg);
 
-      // Graceful fallback to fast in-browser engine if WebGPU fails mid-flight
       const allActiveChunks = vectorStore.getAllChunks(activeSet);
       await synthesizeFastInBrowser(prompt, mode, retrieved, allActiveChunks, sendToken);
 

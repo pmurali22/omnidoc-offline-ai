@@ -3,21 +3,46 @@ import { UploadCloud, FileText, Sparkles, AlertCircle } from 'lucide-react';
 
 interface PdfDropzoneProps {
   onFilesSelected: (files: File[]) => void;
+  onInvalidFiles?: (rejectedNames: string[]) => void;
   onLoadSamples: () => void;
   isProcessing: boolean;
 }
 
 export const PdfDropzone: React.FC<PdfDropzoneProps> = ({
   onFilesSelected,
+  onInvalidFiles,
   onLoadSamples,
   isProcessing
 }) => {
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const filterAndDispatchFiles = (fileList: FileList | File[]) => {
+    const allFiles = Array.from(fileList);
+    const validPdfs: File[] = [];
+    const invalidNames: string[] = [];
+
+    for (const file of allFiles) {
+      if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+        validPdfs.push(file);
+      } else {
+        invalidNames.push(file.name);
+      }
+    }
+
+    if (invalidNames.length > 0 && onInvalidFiles) {
+      onInvalidFiles(invalidNames);
+    }
+    if (validPdfs.length > 0) {
+      onFilesSelected(validPdfs);
+    }
+  };
+
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDragOver(true);
+    if (!isProcessing) {
+      setIsDragOver(true);
+    }
   };
 
   const handleDragLeave = (e: React.DragEvent) => {
@@ -28,26 +53,20 @@ export const PdfDropzone: React.FC<PdfDropzoneProps> = ({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragOver(false);
+    if (isProcessing) return;
 
-    const droppedFiles = Array.from(e.dataTransfer.files).filter(
-      file => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-    );
-
-    if (droppedFiles.length > 0) {
-      onFilesSelected(droppedFiles);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      filterAndDispatchFiles(e.dataTransfer.files);
     }
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      const selected = Array.from(e.target.files).filter(
-        file => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-      );
-      if (selected.length > 0) {
-        onFilesSelected(selected);
-      }
-      e.target.value = '';
+    const input = e.target;
+    if (input.files && input.files.length > 0 && !isProcessing) {
+      filterAndDispatchFiles(input.files);
     }
+    // Always reset so selecting the same PDF twice or adding another batch offline triggers onChange
+    input.value = '';
   };
 
   return (
@@ -67,6 +86,9 @@ export const PdfDropzone: React.FC<PdfDropzoneProps> = ({
         multiple
         accept="application/pdf,.pdf"
         className="hidden"
+        onClick={(e) => {
+          (e.target as HTMLInputElement).value = '';
+        }}
         onChange={handleFileInputChange}
       />
 

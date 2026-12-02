@@ -1,15 +1,27 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
 export default defineConfig({
   base: './',
+  resolve: {
+    alias: {
+      'onnxruntime-common': path.resolve(
+        __dirname,
+        'node_modules/onnxruntime-web/node_modules/onnxruntime-common/dist/esm/index.js'
+      )
+    }
+  },
   plugins: [
     react(),
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: 'auto',
-      includeAssets: ['favicon.svg', 'icon-192.png', 'icon-512.png', 'pdf.worker.min.mjs'],
+      includeAssets: [],
       manifest: {
         name: 'OmniDoc - Offline Multi-PDF AI Analyzer',
         short_name: 'OmniDoc AI',
@@ -37,17 +49,41 @@ export default defineConfig({
         ]
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm,mjs}'],
+        // Precache all local scripts, styles, wasm runtimes, cmaps, and fonts (up to 50MB)
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm,mjs,bcmap,pfb,ttf}'],
         maximumFileSizeToCacheInBytes: 50 * 1024 * 1024,
+        clientsClaim: true,
+        skipWaiting: true,
         runtimeCaching: [
           {
-            urlPattern: ({ request }) => request.destination === 'document' || request.destination === 'script' || request.destination === 'style' || request.destination === 'worker',
+            // Cache-first for all local app and worker assets
+            urlPattern: ({ request }) =>
+              request.destination === 'document' ||
+              request.destination === 'script' ||
+              request.destination === 'style' ||
+              request.destination === 'worker' ||
+              request.destination === 'font',
             handler: 'CacheFirst',
             options: {
               cacheName: 'omnidoc-app-cache',
               expiration: {
-                maxEntries: 100,
-                maxAgeSeconds: 30 * 24 * 60 * 60
+                maxEntries: 120,
+                maxAgeSeconds: 30 * 24 * 60 * 60 // 30 days
+              }
+            }
+          },
+          {
+            // Cache-first for Hugging Face and GitHub model weights & configs (including LFS/XetHub redirects)
+            urlPattern: /^https?:\/\/(?:huggingface\.co|cdn-lfs.*\.huggingface\.co|.*\.hf\.co|raw\.githubusercontent\.com)/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'omnidoc-model-weights-cache',
+              expiration: {
+                maxEntries: 200,
+                maxAgeSeconds: 90 * 24 * 60 * 60 // 90 days
+              },
+              cacheableResponse: {
+                statuses: [0, 200]
               }
             }
           }

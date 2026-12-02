@@ -4,8 +4,9 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
+    "postinstall": "node scripts/copy-assets.js",
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "node scripts/copy-assets.js && tsc && vite build",
     "preview": "vite preview"
   },
   "dependencies": {

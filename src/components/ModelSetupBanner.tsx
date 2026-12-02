@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, CheckCircle2, ChevronDown, ChevronUp, HardDrive, Cpu, Zap, RefreshCw } from 'lucide-react';
+import { Sparkles, CheckCircle2, ChevronDown, ChevronUp, HardDrive, Cpu, Zap, Activity } from 'lucide-react';
 import { EngineType } from '../types';
 
 interface ModelSetupBannerProps {
@@ -8,6 +8,8 @@ interface ModelSetupBannerProps {
   loadProgress: number;
   statusText: string;
   isReady: boolean;
+  isExpanded?: boolean;
+  onToggleExpand?: () => void;
   onSelectEngine: (engine: EngineType, modelId: string) => void;
   onReloadModel: () => void;
 }
@@ -18,10 +20,19 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
   loadProgress,
   statusText,
   isReady,
-  onSelectEngine,
-  onReloadModel
+  isExpanded: controlledExpanded,
+  onToggleExpand,
+  onSelectEngine
 }) => {
-  const [isExpanded, setIsExpanded] = useState<boolean>(false);
+  const [internalExpanded, setInternalExpanded] = useState<boolean>(false);
+  const isExpanded = controlledExpanded !== undefined ? controlledExpanded : internalExpanded;
+  const handleToggle = () => {
+    if (onToggleExpand) {
+      onToggleExpand();
+    } else {
+      setInternalExpanded(prev => !prev);
+    }
+  };
 
   return (
     <div className="bg-slate-900 border-b border-slate-800 transition-all">
@@ -64,8 +75,8 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
             )}
 
             <button
-              onClick={() => setIsExpanded(!isExpanded)}
-              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-white rounded-lg text-xs font-medium border border-slate-700 flex items-center space-x-1.5 transition-colors"
+              onClick={handleToggle}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-white rounded-lg text-xs font-medium border border-slate-700 flex items-center space-x-1.5 transition-colors cursor-pointer"
             >
               <span>Engines & Weights</span>
               {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
@@ -75,7 +86,7 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
 
         {/* Expanded Engine Selection Drawer */}
         {isExpanded && (
-          <div className="mt-4 pt-4 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="mt-4 pt-4 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             
             {/* Option 1: Fast In-Browser Engine */}
             <div
@@ -89,7 +100,7 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
               <div className="flex items-center justify-between mb-1.5">
                 <div className="flex items-center space-x-2">
                   <Cpu className="w-4 h-4 text-emerald-400" />
-                  <span className="text-xs font-bold text-slate-200">Fast In-Browser Engine</span>
+                  <span className="text-xs font-bold text-slate-200">Fast In-Browser</span>
                 </div>
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-semibold">
                   Instant • 0 MB
@@ -100,11 +111,34 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
               </p>
             </div>
 
-            {/* Option 2: WebLLM WebGPU */}
+            {/* Option 2: Transformers.js WASM Engine */}
+            <div
+              onClick={() => onSelectEngine('wasm', 'Xenova/all-MiniLM-L6-v2')}
+              className={`p-3.5 rounded-xl border transition-all cursor-pointer ${
+                engineType === 'wasm'
+                  ? 'bg-indigo-950/40 border-indigo-500/80 ring-1 ring-indigo-500/50'
+                  : 'bg-slate-850 hover:bg-slate-800 border-slate-800 hover:border-slate-700'
+              }`}
+            >
+              <div className="flex items-center justify-between mb-1.5">
+                <div className="flex items-center space-x-2">
+                  <Activity className="w-4 h-4 text-sky-400" />
+                  <span className="text-xs font-bold text-slate-200">Transformers.js WASM</span>
+                </div>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-400 font-semibold">
+                  Local /ort/ • ~25 MB
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                ONNX SIMD-threaded WASM runtime bundled locally in /ort/. Dense 384-dim semantic embeddings.
+              </p>
+            </div>
+
+            {/* Option 3: WebLLM Qwen 2.5 */}
             <div
               onClick={() => onSelectEngine('webgpu', 'Qwen2.5-1.5B-Instruct-q4f16_1-MLC')}
               className={`p-3.5 rounded-xl border transition-all cursor-pointer ${
-                engineType === 'webgpu'
+                engineType === 'webgpu' && modelName.includes('Qwen')
                   ? 'bg-indigo-950/40 border-indigo-500/80 ring-1 ring-indigo-500/50'
                   : 'bg-slate-850 hover:bg-slate-800 border-slate-800 hover:border-slate-700'
               }`}
@@ -112,7 +146,7 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
               <div className="flex items-center justify-between mb-1.5">
                 <div className="flex items-center space-x-2">
                   <Zap className="w-4 h-4 text-amber-400" />
-                  <span className="text-xs font-bold text-slate-200">Qwen 2.5 1.5B (WebGPU)</span>
+                  <span className="text-xs font-bold text-slate-200">Qwen 2.5 1.5B</span>
                 </div>
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 font-semibold">
                   WebGPU • ~900 MB
@@ -123,11 +157,11 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
               </p>
             </div>
 
-            {/* Option 3: Llama 3.2 1B */}
+            {/* Option 4: WebLLM Llama 3.2 */}
             <div
               onClick={() => onSelectEngine('webgpu', 'Llama-3.2-1B-Instruct-q4f16_1-MLC')}
               className={`p-3.5 rounded-xl border transition-all cursor-pointer ${
-                modelName.includes('Llama')
+                engineType === 'webgpu' && modelName.includes('Llama')
                   ? 'bg-indigo-950/40 border-indigo-500/80 ring-1 ring-indigo-500/50'
                   : 'bg-slate-850 hover:bg-slate-800 border-slate-800 hover:border-slate-700'
               }`}
@@ -135,7 +169,7 @@ export const ModelSetupBanner: React.FC<ModelSetupBannerProps> = ({
               <div className="flex items-center justify-between mb-1.5">
                 <div className="flex items-center space-x-2">
                   <HardDrive className="w-4 h-4 text-purple-400" />
-                  <span className="text-xs font-bold text-slate-200">Llama 3.2 1B (WebGPU)</span>
+                  <span className="text-xs font-bold text-slate-200">Llama 3.2 1B</span>
                 </div>
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-400 font-semibold">
                   WebGPU • ~800 MB

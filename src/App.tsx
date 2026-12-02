@@ -7,11 +7,18 @@ import { PdfList } from './components/PdfList';
 import { SynthesisView } from './components/SynthesisView';
 import { ChatView } from './components/ChatView';
 import { createSampleDocuments } from './utils/samplePdfs';
-import { PdfDocument, ChatMessage, EngineType, PresetMode, Citation } from './types';
-import { Layers, MessageSquare, Shield, Sparkles } from 'lucide-react';
+import { PdfDocument, DocumentChunk, ChatMessage, EngineType, PresetMode, Citation } from './types';
+import { Layers, MessageSquare, Shield, AlertCircle, XCircle, X } from 'lucide-react';
 
 const STORAGE_KEY_DOCS = 'omnidoc_stored_documents';
 const STORAGE_KEY_CHAT = 'omnidoc_stored_chat';
+
+export interface UploadError {
+  id: string;
+  fileName: string;
+  error: string;
+  timestamp: number;
+}
 
 export const App: React.FC = () => {
   const [documents, setDocuments] = useState<PdfDocument[]>([]);
@@ -26,9 +33,10 @@ export const App: React.FC = () => {
   const [isModelReady, setIsModelReady] = useState<boolean>(true);
   const [showModelSetup, setShowModelSetup] = useState<boolean>(false);
 
-  // Parsing state
+  // Parsing state & Actionable Error Reporting
   const [isProcessingPdfs, setIsProcessingPdfs] = useState<boolean>(false);
   const [parsingProgress, setParsingProgress] = useState<{ current: number; total: number; name: string } | null>(null);
+  const [uploadErrors, setUploadErrors] = useState<UploadError[]>([]);
 
   // Synthesis state
   const [synthesisText, setSynthesisText] = useState<string>('');
@@ -39,9 +47,10 @@ export const App: React.FC = () => {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isChatStreaming, setIsChatStreaming] = useState<boolean>(false);
 
-  // Worker refs
+  // Worker refs & hydration guard
   const pdfWorkerRef = useRef<Worker | null>(null);
   const aiWorkerRef = useRef<Worker | null>(null);
+  const docsHydratedRef = useRef<boolean>(false);
 
   // Initialize workers and load persisted data
   useEffect(() => {
@@ -70,6 +79,24 @@ export const App: React.FC = () => {
         setLoadProgress(100);
         setIsModelReady(true);
         setStatusText(msg.text || 'Engine ready.');
+        if (msg.engine === 'fast-client') {
+          setEngineType('fast-client');
+          setModelId('fast-client-engine');
+          setModelName('Fast In-Browser Engine (0MB)');
+        }
+      } else if (msg.type === 'SYNC_COMPLETE') {
+        // If updated chunks with embeddings returned, update stored documents
+        if (msg.updatedChunks && msg.updatedChunks.length > 0) {
+          setDocuments(prev => {
+            const chunkMap = new Map<string, DocumentChunk>(
+              (msg.updatedChunks as DocumentChunk[]).map((c: DocumentChunk) => [c.id, c])
+            );
+            return prev.map(doc => ({
+              ...doc,
+              chunks: doc.chunks.map(ch => chunkMap.get(ch.id) || ch)
+            }));
+          });
+        }
       } else if (msg.type === 'QUERY_CITATIONS') {
         if (msg.queryId === 'synthesis-run') {
           setSynthesisCitations(msg.citations || []);
@@ -93,27 +120,48 @@ export const App: React.FC = () => {
       }
     };
 
+    aiWorker.onerror = (err: ErrorEvent) => {
+      console.error('AI Worker error:', err);
+      setIsSynthesizing(false);
+      setIsChatStreaming(false);
+      setUploadErrors(prev => [
+        {
+          id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          fileName: 'Local AI Worker',
+          error: err.message || 'Unexpected AI worker error. Falling back to Fast In-Browser Engine.',
+          timestamp: Date.now()
+        },
+        ...prev
+      ]);
+    };
+
     // Load persisted documents from IndexedDB
     get(STORAGE_KEY_DOCS).then((savedDocs: PdfDocument[] | undefined) => {
-      if (savedDocs && savedDocs.length > 0) {
+      if (savedDocs !== undefined) {
         setDocuments(savedDocs);
-        // Sync chunks with AI Worker
-        const allChunks = savedDocs.flatMap(d => d.chunks);
-        aiWorker.postMessage({
-          type: 'SYNC_CHUNKS',
-          chunks: allChunks
-        });
+        docsHydratedRef.current = true;
+        if (savedDocs.length > 0) {
+          const allChunks = savedDocs.flatMap(d => d.chunks);
+          aiWorker.postMessage({
+            type: 'SYNC_CHUNKS',
+            chunks: allChunks
+          });
+        }
       } else {
-        // Load default realistic sample documents for instant testing!
+        // First visit: load default realistic sample documents for instant testing
         const samples = createSampleDocuments();
         setDocuments(samples);
-        set(STORAGE_KEY_DOCS, samples);
+        docsHydratedRef.current = true;
+        set(STORAGE_KEY_DOCS, samples).catch(() => {});
         aiWorker.postMessage({
           type: 'SYNC_CHUNKS',
           chunks: samples.flatMap(s => s.chunks)
         });
       }
-    }).catch(err => console.error('Failed to restore documents from IDB:', err));
+    }).catch(err => {
+      console.error('Failed to restore documents from IDB:', err);
+      docsHydratedRef.current = true;
+    });
 
     // Load persisted chat
     get(STORAGE_KEY_CHAT).then((savedChat: ChatMessage[] | undefined) => {
@@ -128,10 +176,12 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Save documents to IndexedDB whenever documents state changes
+  // Persist documents to IndexedDB whenever documents change after initial hydration
   useEffect(() => {
-    if (documents.length > 0) {
-      set(STORAGE_KEY_DOCS, documents);
+    if (docsHydratedRef.current) {
+      set(STORAGE_KEY_DOCS, documents).catch(err =>
+        console.error('Failed to persist documents to IndexedDB:', err)
+      );
     }
   }, [documents]);
 
@@ -162,13 +212,41 @@ export const App: React.FC = () => {
       try {
         const buffer = await file.arrayBuffer();
 
-        await new Promise<void>((resolve, reject) => {
+        await new Promise<void>((resolve) => {
+          const cleanup = () => {
+            worker.removeEventListener('message', handleWorkerMessage);
+            worker.removeEventListener('error', handleWorkerError);
+            worker.removeEventListener('messageerror', handleWorkerMessageError);
+          };
+
+          const reportError = (message: string) => {
+            cleanup();
+            setUploadErrors(prev => [
+              {
+                id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                fileName: file.name,
+                error: message,
+                timestamp: Date.now()
+              },
+              ...prev
+            ]);
+            resolve();
+          };
+
+          const handleWorkerError = (err: ErrorEvent) => {
+            reportError(err.message || 'PDF worker crashed while parsing document.');
+          };
+
+          const handleWorkerMessageError = () => {
+            reportError('Failed to transfer PDF payload to worker.');
+          };
+
           const handleWorkerMessage = (e: MessageEvent) => {
             const data = e.data;
             if (data.docId !== docId) return;
 
             if (data.type === 'PARSE_COMPLETE') {
-              worker.removeEventListener('message', handleWorkerMessage);
+              cleanup();
 
               const newDoc: PdfDocument = {
                 id: docId,
@@ -193,13 +271,13 @@ export const App: React.FC = () => {
 
               resolve();
             } else if (data.type === 'PARSE_ERROR') {
-              worker.removeEventListener('message', handleWorkerMessage);
-              console.error('PDF Parse Error:', data.error);
-              resolve(); // continue with other files
+              reportError(data.error || 'Failed to parse PDF document');
             }
           };
 
           worker.addEventListener('message', handleWorkerMessage);
+          worker.addEventListener('error', handleWorkerError);
+          worker.addEventListener('messageerror', handleWorkerMessageError);
 
           worker.postMessage({
             type: 'PARSE_PDF',
@@ -210,13 +288,33 @@ export const App: React.FC = () => {
           }, [buffer]);
         });
 
-      } catch (err) {
-        console.error('Error reading PDF file:', err);
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setUploadErrors(prev => [
+          {
+            id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            fileName: file.name,
+            error: `Failed to read file: ${errMsg}`,
+            timestamp: Date.now()
+          },
+          ...prev
+        ]);
       }
     }
 
     setIsProcessingPdfs(false);
     setParsingProgress(null);
+  };
+
+  // Handle invalid non-PDF files
+  const handleInvalidFiles = (rejectedNames: string[]) => {
+    const newErrors: UploadError[] = rejectedNames.map(name => ({
+      id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      fileName: name,
+      error: 'Unsupported file format. Only .pdf documents can be parsed.',
+      timestamp: Date.now()
+    }));
+    setUploadErrors(prev => [...newErrors, ...prev]);
   };
 
   // Load sample PDFs
@@ -265,7 +363,6 @@ export const App: React.FC = () => {
   const handleClearAll = () => {
     if (window.confirm('Are you sure you want to clear all uploaded documents and vectors?')) {
       setDocuments([]);
-      set(STORAGE_KEY_DOCS, []);
       if (aiWorkerRef.current) {
         aiWorkerRef.current.postMessage({
           type: 'CLEAR_ALL_DOCS'
@@ -286,6 +383,11 @@ export const App: React.FC = () => {
       setIsModelReady(false);
       setLoadProgress(10);
       setStatusText('Initializing WebGPU Engine...');
+    } else if (engine === 'wasm') {
+      setModelName('Transformers.js MiniLM (WASM)');
+      setIsModelReady(false);
+      setLoadProgress(10);
+      setStatusText('Initializing ONNX WASM Embedding Engine...');
     } else {
       setModelName('Fast In-Browser Engine (0MB)');
       setIsModelReady(true);
@@ -365,16 +467,21 @@ export const App: React.FC = () => {
     set(STORAGE_KEY_CHAT, []);
   };
 
+  const dismissError = (errId: string) => {
+    setUploadErrors(prev => prev.filter(e => e.id !== errId));
+  };
+
   const activeDocCount = documents.filter(d => d.active).length;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
       
-      {/* App Header */}
+      {/* App Header with Offline Pre-Flight Self-Check */}
       <Header
         engineType={engineType}
         modelName={modelName}
         isModelReady={isModelReady}
+        loadProgress={loadProgress}
         totalDocs={documents.length}
         activeDocs={activeDocCount}
         onClearAll={handleClearAll}
@@ -388,6 +495,8 @@ export const App: React.FC = () => {
         loadProgress={loadProgress}
         statusText={statusText}
         isReady={isModelReady}
+        isExpanded={showModelSetup}
+        onToggleExpand={() => setShowModelSetup(prev => !prev)}
         onSelectEngine={handleSelectEngine}
         onReloadModel={() => handleSelectEngine(engineType, modelId)}
       />
@@ -395,6 +504,33 @@ export const App: React.FC = () => {
       {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         
+        {/* Actionable Error Banners */}
+        {uploadErrors.length > 0 && (
+          <div className="space-y-2">
+            {uploadErrors.map((err) => (
+              <div
+                key={err.id}
+                className="p-3.5 bg-rose-950/70 border border-rose-500/50 rounded-xl flex items-start justify-between text-xs text-rose-200 shadow-lg animate-in fade-in"
+              >
+                <div className="flex items-start space-x-2.5 min-w-0">
+                  <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold text-white">Upload Error ({err.fileName}):</span>{' '}
+                    <span>{err.error}</span>
+                  </div>
+                </div>
+                <button
+                  onClick={() => dismissError(err.id)}
+                  className="p-1 text-rose-400 hover:text-white rounded-lg hover:bg-rose-900/50 ml-2 shrink-0 cursor-pointer"
+                  title="Dismiss error"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Parsing Progress Banner */}
         {isProcessingPdfs && parsingProgress && (
           <div className="p-4 bg-indigo-950/60 border border-indigo-500/40 rounded-2xl flex items-center space-x-3 text-indigo-200">
@@ -412,6 +548,7 @@ export const App: React.FC = () => {
         <section className="space-y-4">
           <PdfDropzone
             onFilesSelected={handleFilesSelected}
+            onInvalidFiles={handleInvalidFiles}
             onLoadSamples={handleLoadSamples}
             isProcessing={isProcessingPdfs}
           />
